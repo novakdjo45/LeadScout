@@ -1,0 +1,521 @@
+"""SQLite persistence layer for LeadScout (leads, deduplication keys, CRM status, and run logs).
+
+Falls back cleanly to in-memory JSON storage if SQLite is unavailable or unwritable.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "leadscout.db"
+CRM_STATUSES = ("To Contact", "Replied", "Follow-Up Needed")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class LeadStorage:
+    """Thread-safe lightweight SQLite store with graceful JSON/memory fallback."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        self._use_fallback = False
+        self._fallback_leads: dict[str, dict[str, Any]] = {}
+        self._fallback_seen: set[str] = set()
+        self._fallback_runs: list[dict[str, Any]] = []
+        self._init_db()
+
+    @property
+    def backend_name(self) -> str:
+        return "in-memory" if self._use_fallback else f"sqlite ({self.db_path.name})"
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        try:
+            with self._connect() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS leads (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        dedup_key TEXT UNIQUE NOT NULL,
+                        name TEXT NOT NULL,
+                        lead_type TEXT NOT NULL,
+                        company_summary TEXT DEFAULT '',
+                        website_url TEXT DEFAULT '',
+                        social_url TEXT DEFAULT '',
+                        contact_name TEXT DEFAULT '',
+                        contact_role TEXT DEFAULT '',
+                        contact_source TEXT DEFAULT '',
+                        email TEXT DEFAULT '',
+                        email_status TEXT DEFAULT 'Unverified',
+                        recent_news TEXT DEFAULT '',
+                        follower_count INTEGER,
+                        team_size_estimate INTEGER,
+                        copy_audit_hook TEXT DEFAULT '',
+                        icebreaker TEXT DEFAULT '',
+                        crm_status TEXT DEFAULT 'To Contact',
+                        niche TEXT DEFAULT '',
+                        source_query TEXT DEFAULT '',
+                        run_id TEXT DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS seen_entities (
+                        dedup_key TEXT PRIMARY KEY,
+                        entity_type TEXT NOT NULL,
+                        raw_value TEXT NOT NULL,
+                        first_seen_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS run_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        niche TEXT NOT NULL,
+                        discovered_count INTEGER DEFAULT 0,
+                        duplicate_count INTEGER DEFAULT 0,
+                        filtered_count INTEGER DEFAULT 0,
+                        approved_count INTEGER DEFAULT 0,
+                        audited_count INTEGER DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    );
+                    """
+                )
+                # Lightweight schema migration for existing DBs
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+                if "contact_source" not in cols:
+                    conn.execute("ALTER TABLE leads ADD COLUMN contact_source TEXT DEFAULT ''")
+                if "social_url" not in cols:
+                    conn.execute("ALTER TABLE leads ADD COLUMN social_url TEXT DEFAULT ''")
+                if "run_id" not in cols:
+                    conn.execute("ALTER TABLE leads ADD COLUMN run_id TEXT DEFAULT ''")
+                if "company_summary" not in cols:
+                    conn.execute("ALTER TABLE leads ADD COLUMN company_summary TEXT DEFAULT ''")
+        except (sqlite3.Error, OSError):
+            self._use_fallback = True
+
+    def is_seen(self, dedup_key: str) -> bool:
+        if not dedup_key:
+            return False
+        if self._use_fallback:
+            return dedup_key in self._fallback_seen or dedup_key in self._fallback_leads
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM seen_entities WHERE dedup_key = ? UNION SELECT 1 FROM leads WHERE dedup_key = ? LIMIT 1",
+                    (dedup_key, dedup_key),
+                ).fetchone()
+                return row is not None
+        except sqlite3.Error:
+            return dedup_key in self._fallback_seen
+
+    def mark_seen(self, dedup_key: str, entity_type: str = "entity", raw_value: str = "") -> None:
+        if not dedup_key:
+            return
+        if self._use_fallback:
+            self._fallback_seen.add(dedup_key)
+            return
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (dedup_key, entity_type, raw_value or dedup_key, _utc_now()),
+                )
+        except sqlite3.Error:
+            self._fallback_seen.add(dedup_key)
+
+    def get_all_seen_keys(self) -> set[str]:
+        if self._use_fallback:
+            return set(self._fallback_seen) | set(self._fallback_leads.keys())
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT dedup_key FROM seen_entities UNION SELECT dedup_key FROM leads"
+                ).fetchall()
+                return {str(r["dedup_key"]) for r in rows}
+        except sqlite3.Error:
+            return set(self._fallback_seen)
+
+    def upsert_lead(self, lead: dict[str, Any]) -> bool:
+        """Insert a new lead and register its dedup_key.
+
+        Returns True if newly inserted, False if it already existed.
+        """
+        dedup_key = str(lead.get("dedup_key") or "").strip()
+        if not dedup_key:
+            return False
+
+        now = _utc_now()
+        crm_status = lead.get("crm_status") or "To Contact"
+        if crm_status not in CRM_STATUSES:
+            crm_status = "To Contact"
+
+        record = {
+            "dedup_key": dedup_key,
+            "name": str(lead.get("name") or "Unknown").strip(),
+            "lead_type": str(lead.get("lead_type") or "Startup").strip(),
+            "company_summary": str(lead.get("company_summary") or "").strip(),
+            "website_url": str(lead.get("website_url") or "").strip(),
+            "social_url": str(lead.get("social_url") or "").strip(),
+            "contact_name": str(lead.get("contact_name") or "").strip(),
+            "contact_role": str(lead.get("contact_role") or "").strip(),
+            "contact_source": str(lead.get("contact_source") or "").strip(),
+            "email": str(lead.get("email") or "").strip(),
+            "email_status": str(lead.get("email_status") or "Unverified").strip(),
+            "recent_news": str(lead.get("recent_news") or "").strip(),
+            "follower_count": lead.get("follower_count"),
+            "team_size_estimate": lead.get("team_size_estimate"),
+            "copy_audit_hook": str(lead.get("copy_audit_hook") or "").strip(),
+            "icebreaker": str(lead.get("icebreaker") or "").strip(),
+            "crm_status": crm_status,
+            "niche": str(lead.get("niche") or "").strip(),
+            "source_query": str(lead.get("source_query") or "").strip(),
+            "run_id": str(lead.get("run_id") or "").strip(),
+            "created_at": str(lead.get("created_at") or now),
+            "updated_at": now,
+        }
+
+        if self._use_fallback:
+            existed = dedup_key in self._fallback_leads
+            if not existed:
+                self._fallback_leads[dedup_key] = record
+                self._fallback_seen.add(dedup_key)
+                return True
+            return False
+
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO leads (
+                        dedup_key, name, lead_type, company_summary, website_url, social_url, contact_name, contact_role,
+                        contact_source, email, email_status, recent_news, follower_count, team_size_estimate,
+                        copy_audit_hook, icebreaker, crm_status, niche, source_query, run_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["dedup_key"],
+                        record["name"],
+                        record["lead_type"],
+                        record["company_summary"],
+                        record["website_url"],
+                        record["social_url"],
+                        record["contact_name"],
+                        record["contact_role"],
+                        record["contact_source"],
+                        record["email"],
+                        record["email_status"],
+                        record["recent_news"],
+                        record["follower_count"],
+                        record["team_size_estimate"],
+                        record["copy_audit_hook"],
+                        record["icebreaker"],
+                        record["crm_status"],
+                        record["niche"],
+                        record["source_query"],
+                        record["run_id"],
+                        record["created_at"],
+                        record["updated_at"],
+                    ),
+                )
+                entity_type = dedup_key.split(":", 1)[0] if ":" in dedup_key else "entity"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (dedup_key, entity_type, record["website_url"] or record["name"], now),
+                )
+                return cur.rowcount > 0
+        except sqlite3.Error:
+            existed = dedup_key in self._fallback_leads
+            self._fallback_leads[dedup_key] = record
+            self._fallback_seen.add(dedup_key)
+            return not existed
+
+    def update_crm_status(self, dedup_key: str, crm_status: str) -> bool:
+        if not dedup_key or crm_status not in CRM_STATUSES:
+            return False
+        now = _utc_now()
+        if self._use_fallback:
+            if dedup_key in self._fallback_leads:
+                self._fallback_leads[dedup_key]["crm_status"] = crm_status
+                self._fallback_leads[dedup_key]["updated_at"] = now
+                return True
+            return False
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    "UPDATE leads SET crm_status = ?, updated_at = ? WHERE dedup_key = ?",
+                    (crm_status, now, dedup_key),
+                )
+                return cur.rowcount > 0
+        except sqlite3.Error:
+            return False
+
+    def bulk_update_crm_statuses(self, updates: dict[str, str]) -> int:
+        if not updates:
+            return 0
+        valid_updates = {k: v for k, v in updates.items() if k and v in CRM_STATUSES}
+        if not valid_updates:
+            return 0
+        now = _utc_now()
+        if self._use_fallback:
+            count = 0
+            for k, v in valid_updates.items():
+                if k in self._fallback_leads and self._fallback_leads[k]["crm_status"] != v:
+                    self._fallback_leads[k]["crm_status"] = v
+                    self._fallback_leads[k]["updated_at"] = now
+                    count += 1
+            return count
+        try:
+            with self._connect() as conn:
+                updated = 0
+                for dedup_key, status in valid_updates.items():
+                    cur = conn.execute(
+                        "UPDATE leads SET crm_status = ?, updated_at = ? WHERE dedup_key = ? AND crm_status != ?",
+                        (status, now, dedup_key, status),
+                    )
+                    updated += cur.rowcount
+                return updated
+        except sqlite3.Error:
+            return 0
+
+    def update_lead_fields(self, dedup_key: str, fields: dict[str, Any]) -> bool:
+        """Persist editable CRM/outreach fields for an existing lead."""
+        allowed = {
+            "company_summary",
+            "social_url",
+            "contact_name",
+            "contact_role",
+            "contact_source",
+            "email",
+            "email_status",
+            "copy_audit_hook",
+            "icebreaker",
+            "crm_status",
+        }
+        clean = {k: v for k, v in fields.items() if k in allowed}
+        if "crm_status" in clean and clean["crm_status"] not in CRM_STATUSES:
+            clean.pop("crm_status")
+        if not dedup_key or not clean:
+            return False
+
+        now = _utc_now()
+        if self._use_fallback:
+            if dedup_key not in self._fallback_leads:
+                return False
+            self._fallback_leads[dedup_key].update(clean)
+            self._fallback_leads[dedup_key]["updated_at"] = now
+            return True
+
+        assignments = ", ".join(f"{col} = ?" for col in clean)
+        values = list(clean.values()) + [now, dedup_key]
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    f"UPDATE leads SET {assignments}, updated_at = ? WHERE dedup_key = ?",
+                    values,
+                )
+                return cur.rowcount > 0
+        except sqlite3.Error:
+            return False
+
+    def get_latest_run_id(self) -> str:
+        """Return the most recently saved non-empty run_id."""
+        if self._use_fallback:
+            rows = sorted(self._fallback_leads.values(), key=lambda r: r.get("created_at", ""), reverse=True)
+            for r in rows:
+                rid = str(r.get("run_id") or "").strip()
+                if rid:
+                    return rid
+            return ""
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT run_id FROM leads WHERE run_id != '' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                return str(row["run_id"]) if row else ""
+        except sqlite3.Error:
+            return ""
+
+    def list_leads(
+        self,
+        niche: Optional[str] = None,
+        limit: int = 500,
+        run_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        if self._use_fallback:
+            rows = list(self._fallback_leads.values())
+            if run_id:
+                rows = [r for r in rows if str(r.get("run_id") or "") == run_id]
+            if niche:
+                n_lower = niche.strip().lower()
+                rows = [r for r in rows if n_lower in str(r.get("niche", "")).lower()]
+            rows.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+            return rows[:limit]
+        try:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if run_id:
+                clauses.append("run_id = ?")
+                params.append(run_id)
+            if niche:
+                clauses.append("LOWER(niche) LIKE ?")
+                params.append(f"%{niche.strip().lower()}%")
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT * FROM leads {where_sql} ORDER BY id DESC LIMIT ?",
+                    params,
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.Error:
+            return []
+
+    def clear_all_leads(self, forget_seen: bool = True) -> int:
+        """Delete all saved leads (and optionally reset duplicate tracker & run logs)."""
+        if self._use_fallback:
+            count = len(self._fallback_leads)
+            self._fallback_leads.clear()
+            if forget_seen:
+                self._fallback_seen.clear()
+                self._fallback_runs.clear()
+            return count
+        try:
+            with self._connect() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+                conn.execute("DELETE FROM leads")
+                if forget_seen:
+                    conn.execute("DELETE FROM seen_entities")
+                    conn.execute("DELETE FROM run_logs")
+                return int(count)
+        except sqlite3.Error:
+            return 0
+
+    def delete_lead(self, dedup_key: str, forget_seen: bool = False) -> bool:
+        if not dedup_key:
+            return False
+        if self._use_fallback:
+            existed = self._fallback_leads.pop(dedup_key, None) is not None
+            if forget_seen:
+                self._fallback_seen.discard(dedup_key)
+            return existed
+        try:
+            with self._connect() as conn:
+                cur = conn.execute("DELETE FROM leads WHERE dedup_key = ?", (dedup_key,))
+                if forget_seen:
+                    conn.execute("DELETE FROM seen_entities WHERE dedup_key = ?", (dedup_key,))
+                return cur.rowcount > 0
+        except sqlite3.Error:
+            return False
+
+    def log_run(
+        self,
+        niche: str,
+        discovered_count: int,
+        duplicate_count: int,
+        filtered_count: int,
+        approved_count: int,
+        audited_count: int,
+    ) -> None:
+        entry = {
+            "niche": niche,
+            "discovered_count": discovered_count,
+            "duplicate_count": duplicate_count,
+            "filtered_count": filtered_count,
+            "approved_count": approved_count,
+            "audited_count": audited_count,
+            "created_at": _utc_now(),
+        }
+        if self._use_fallback:
+            self._fallback_runs.insert(0, entry)
+            return
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO run_logs (
+                        niche, discovered_count, duplicate_count,
+                        filtered_count, approved_count, audited_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entry["niche"],
+                        entry["discovered_count"],
+                        entry["duplicate_count"],
+                        entry["filtered_count"],
+                        entry["approved_count"],
+                        entry["audited_count"],
+                        entry["created_at"],
+                    ),
+                )
+        except sqlite3.Error:
+            self._fallback_runs.insert(0, entry)
+
+    def get_recent_runs(self, limit: int = 10) -> list[dict[str, Any]]:
+        if self._use_fallback:
+            return self._fallback_runs[:limit]
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM run_logs ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.Error:
+            return []
+
+    def export_session_json(self) -> str:
+        payload = {
+            "version": 1,
+            "exported_at": _utc_now(),
+            "seen_keys": sorted(self.get_all_seen_keys()),
+            "leads": self.list_leads(limit=2000),
+            "run_logs": self.get_recent_runs(limit=50),
+        }
+        return json.dumps(payload, indent=2)
+
+    def import_session_json(self, raw_json: str) -> dict[str, int]:
+        """Restore leads & seen keys from an exported LeadScout JSON snapshot."""
+        data = json.loads(raw_json)
+        imported_leads = 0
+        imported_keys = 0
+
+        for lead in data.get("leads", []):
+            if isinstance(lead, dict) and lead.get("dedup_key"):
+                if self.upsert_lead(lead):
+                    imported_leads += 1
+                elif lead.get("crm_status"):
+                    self.update_crm_status(str(lead["dedup_key"]), str(lead["crm_status"]))
+
+        for key in data.get("seen_keys", []):
+            if isinstance(key, str) and key.strip():
+                if not self.is_seen(key.strip()):
+                    entity_type = key.split(":", 1)[0] if ":" in key else "entity"
+                    self.mark_seen(key.strip(), entity_type=entity_type, raw_value=key.strip())
+                    imported_keys += 1
+
+        return {"leads_added": imported_leads, "seen_keys_added": imported_keys}

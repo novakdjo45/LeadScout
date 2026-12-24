@@ -1,0 +1,21 @@
+# Secrets & local config
+.env
+.streamlit/secrets.toml
+
+# Local SQLite database & exports
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS files
+.DS_Store
+Thumbs.db
