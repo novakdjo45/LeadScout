@@ -95,6 +95,7 @@ class LeadStorage:
                         company_summary TEXT DEFAULT '',
                         website_url TEXT DEFAULT '',
                         social_url TEXT DEFAULT '',
+                        founder_social_url TEXT DEFAULT '',
                         contact_name TEXT DEFAULT '',
                         contact_role TEXT DEFAULT '',
                         contact_source TEXT DEFAULT '',
@@ -134,14 +135,29 @@ class LeadStorage:
                 )
                 # Lightweight schema migration for existing DBs
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
-                if "contact_source" not in cols:
-                    conn.execute("ALTER TABLE leads ADD COLUMN contact_source TEXT DEFAULT ''")
-                if "social_url" not in cols:
-                    conn.execute("ALTER TABLE leads ADD COLUMN social_url TEXT DEFAULT ''")
-                if "run_id" not in cols:
-                    conn.execute("ALTER TABLE leads ADD COLUMN run_id TEXT DEFAULT ''")
-                if "company_summary" not in cols:
-                    conn.execute("ALTER TABLE leads ADD COLUMN company_summary TEXT DEFAULT ''")
+                expected_cols = (
+                    ("company_summary", "TEXT DEFAULT ''"),
+                    ("website_url", "TEXT DEFAULT ''"),
+                    ("social_url", "TEXT DEFAULT ''"),
+                    ("founder_social_url", "TEXT DEFAULT ''"),
+                    ("contact_name", "TEXT DEFAULT ''"),
+                    ("contact_role", "TEXT DEFAULT ''"),
+                    ("contact_source", "TEXT DEFAULT ''"),
+                    ("email", "TEXT DEFAULT ''"),
+                    ("email_status", "TEXT DEFAULT 'Unverified'"),
+                    ("recent_news", "TEXT DEFAULT ''"),
+                    ("follower_count", "INTEGER"),
+                    ("team_size_estimate", "INTEGER"),
+                    ("copy_audit_hook", "TEXT DEFAULT ''"),
+                    ("icebreaker", "TEXT DEFAULT ''"),
+                    ("crm_status", "TEXT DEFAULT 'To Contact'"),
+                    ("niche", "TEXT DEFAULT ''"),
+                    ("source_query", "TEXT DEFAULT ''"),
+                    ("run_id", "TEXT DEFAULT ''"),
+                )
+                for col_name, col_def in expected_cols:
+                    if col_name not in cols:
+                        conn.execute(f"ALTER TABLE leads ADD COLUMN {col_name} {col_def}")
                 # Backfill normalized company/creator name dedup keys for pre-existing leads
                 now = _utc_now()
                 existing_rows = conn.execute("SELECT name FROM leads").fetchall()
@@ -243,6 +259,7 @@ class LeadStorage:
             "company_summary": str(lead.get("company_summary") or "").strip(),
             "website_url": str(lead.get("website_url") or "").strip(),
             "social_url": str(lead.get("social_url") or "").strip(),
+            "founder_social_url": str(lead.get("founder_social_url") or "").strip(),
             "contact_name": str(lead.get("contact_name") or "").strip(),
             "contact_role": str(lead.get("contact_role") or "").strip(),
             "contact_source": str(lead.get("contact_source") or "").strip(),
@@ -299,11 +316,11 @@ class LeadStorage:
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO leads (
-                        dedup_key, name, lead_type, company_summary, website_url, social_url, contact_name, contact_role,
-                        contact_source, email, email_status, recent_news, follower_count, team_size_estimate,
-                        copy_audit_hook, icebreaker, crm_status, niche, source_query, run_id,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        dedup_key, name, lead_type, company_summary, website_url, social_url, founder_social_url,
+                        contact_name, contact_role, contact_source, email, email_status, recent_news,
+                        follower_count, team_size_estimate, copy_audit_hook, icebreaker, crm_status,
+                        niche, source_query, run_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["dedup_key"],
@@ -312,6 +329,7 @@ class LeadStorage:
                         record["company_summary"],
                         record["website_url"],
                         record["social_url"],
+                        record["founder_social_url"],
                         record["contact_name"],
                         record["contact_role"],
                         record["contact_source"],
@@ -421,6 +439,7 @@ class LeadStorage:
         allowed = {
             "company_summary",
             "social_url",
+            "founder_social_url",
             "contact_name",
             "contact_role",
             "contact_source",

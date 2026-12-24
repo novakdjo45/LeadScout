@@ -19,27 +19,59 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from agents import (
-    DEFAULT_MODELS,
-    LLMClient,
-    PageSnapshot,
-    enrich_lead_contact,
-    fetch_page_snapshot,
-    fill_missing_reasons,
-    run_copy_audit_agent,
-    run_discovery_agent,
-)
-from filters import (
-    DuplicateTracker,
-    FilterRules,
-    build_contact_dedup_key,
-    build_dedup_key,
-    evaluate_exclusions,
-    has_known_founder_contact,
-    is_valid_official_url,
-    verify_email,
-)
-from storage import CRM_STATUSES, LeadStorage
+try:
+    from agents import (
+        DEFAULT_MODELS,
+        LLMClient,
+        PageSnapshot,
+        enrich_lead_contact,
+        fetch_page_snapshot,
+        fill_missing_reasons,
+        run_copy_audit_agent,
+        run_discovery_agent,
+    )
+    from filters import (
+        DuplicateTracker,
+        FilterRules,
+        build_contact_dedup_key,
+        build_dedup_key,
+        evaluate_exclusions,
+        has_known_founder_contact,
+        is_valid_official_url,
+        verify_email,
+    )
+    from storage import CRM_STATUSES, LeadStorage
+except ImportError:
+    import importlib
+    import storage as _storage_mod
+    import filters as _filters_mod
+    import agents as _agents_mod
+
+    importlib.reload(_storage_mod)
+    importlib.reload(_filters_mod)
+    importlib.reload(_agents_mod)
+
+    from agents import (
+        DEFAULT_MODELS,
+        LLMClient,
+        PageSnapshot,
+        enrich_lead_contact,
+        fetch_page_snapshot,
+        fill_missing_reasons,
+        run_copy_audit_agent,
+        run_discovery_agent,
+    )
+    from filters import (
+        DuplicateTracker,
+        FilterRules,
+        build_contact_dedup_key,
+        build_dedup_key,
+        evaluate_exclusions,
+        has_known_founder_contact,
+        is_valid_official_url,
+        verify_email,
+    )
+    from storage import CRM_STATUSES, LeadStorage
 
 # Load local .env if present (never overrides already-set env vars)
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
@@ -841,7 +873,7 @@ else:
                 str(r.get(k, ""))
                 for k in (
                     "name", "company_summary", "contact_name", "contact_role",
-                    "contact_source", "social_url", "email", "niche",
+                    "contact_source", "social_url", "founder_social_url", "email", "niche",
                     "copy_audit_hook", "icebreaker",
                 )
             ).lower()
@@ -869,6 +901,15 @@ else:
             "Website/Profile URL": _non_blank(r.get("website_url"), "Not found — no official website matched this niche"),
             "Social / Instagram": _non_blank(r.get("social_url"), "Not found — no matching Instagram/social profile in search results"),
             "Contact Name & Role": format_contact_display(r.get("contact_name", ""), r.get("contact_role", "")),
+            "Founder Social Media": _non_blank(
+                r.get("founder_social_url"),
+                (
+                    "Not found — founder contact not publicly listed"
+                    if str(r.get("contact_name") or "").strip().lower().startswith("not found")
+                    or not str(r.get("contact_name") or "").strip()
+                    else "Not found — no personal social profile listed for founder"
+                ),
+            ),
             "LinkedIn / Contact Source": _non_blank(r.get("contact_source"), "Not found — no LinkedIn or contact page publicly listed"),
             "Email": _non_blank(r.get("email"), "Not found — no public email on site or search"),
             "Email Status": r.get("email_status", "Unverified"),
@@ -896,6 +937,7 @@ else:
             "Website/Profile URL",
             "Social / Instagram",
             "Contact Name & Role",
+            "Founder Social Media",
             "LinkedIn / Contact Source",
             "Email",
             "Email Status",
@@ -912,6 +954,7 @@ else:
             "Website/Profile URL": st.column_config.LinkColumn("Website / Profile URL", width="medium"),
             "Social / Instagram": st.column_config.LinkColumn("Social / Instagram", width="medium"),
             "Contact Name & Role": st.column_config.TextColumn("Contact Name & Role", width="medium"),
+            "Founder Social Media": st.column_config.LinkColumn("Founder Social Media", width="medium"),
             "LinkedIn / Contact Source": st.column_config.LinkColumn("LinkedIn / Contact Source", width="medium"),
             "Email": st.column_config.TextColumn("Email", width="medium"),
             "Email Status": st.column_config.TextColumn("Email Status", width="small"),
@@ -944,6 +987,10 @@ else:
         new_social = str(edited_df.iloc[idx]["Social / Instagram"] or "").strip()
         if new_social != str(df.iloc[idx]["Social / Instagram"] or "").strip():
             updates["social_url"] = new_social
+
+        new_founder_social = str(edited_df.iloc[idx]["Founder Social Media"] or "").strip()
+        if new_founder_social != str(df.iloc[idx]["Founder Social Media"] or "").strip():
+            updates["founder_social_url"] = new_founder_social
 
         new_source = str(edited_df.iloc[idx]["LinkedIn / Contact Source"] or "").strip()
         if new_source != str(df.iloc[idx]["LinkedIn / Contact Source"] or "").strip():

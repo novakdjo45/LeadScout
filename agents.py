@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from filters import (
     extract_all_public_emails,
     extract_public_email,
+    has_known_founder_contact,
     is_blocked_domain,
     is_blocked_outreach_email,
     is_page_relevant_to_niche,
@@ -73,7 +74,11 @@ class RawLeadCandidate(BaseModel):
     )
     social_url: str = Field(
         default="",
-        description="Primary Instagram, YouTube, TikTok, or X/Twitter profile URL if explicitly shown.",
+        description="Primary company/brand Instagram, YouTube, TikTok, or X/Twitter profile URL if explicitly shown.",
+    )
+    founder_social_url: str = Field(
+        default="",
+        description="Founder/contact person's personal social media profile URL (Instagram, X/Twitter, YouTube, or LinkedIn) if explicitly shown.",
     )
     email: str = Field(
         default="",
@@ -949,6 +954,113 @@ def find_social_url(
     return _pick_best_social(candidates, name=clean_name)
 
 
+def _is_valid_founder_social_profile(url: str) -> bool:
+    """Validate a personal social profile URL (Instagram, X/Twitter, YouTube, TikTok, or LinkedIn /in/)."""
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    host = normalize_domain(u)
+    if host == "linkedin.com":
+        parsed = urlparse(u)
+        segs = [s.strip() for s in parsed.path.split("/") if s.strip()]
+        if len(segs) < 2 or segs[0].lower() != "in":
+            return False
+        handle = segs[1].lower()
+        if len(handle) < 2 or handle in {"share", "dir", "pub", "search", "jobs", "company"}:
+            return False
+        return True
+    return _is_valid_social_profile(u)
+
+
+def _founder_name_tokens(founder_name: str) -> list[str]:
+    primary = (founder_name or "").split(",", 1)[0].strip().lower()
+    skip = {"dr", "mr", "mrs", "ms", "miss", "prof", "md", "phd", "jr", "sr", "ii", "iii"}
+    return [t for t in re.findall(r"[a-z0-9]+", primary) if len(t) >= 2 and t not in skip]
+
+
+def find_founder_social_url(
+    founder_name: str,
+    company_name: str = "",
+    company_social_url: str = "",
+    is_creator: bool = False,
+    search_api_key: str = "",
+    search_provider: str = "Auto",
+    fallback_linkedin_url: str = "",
+) -> str:
+    """Search for a real founder/contact's personal social profile URL."""
+    ok_founder, _ = has_known_founder_contact(founder_name)
+    if not ok_founder:
+        return ""
+
+    tokens = _founder_name_tokens(founder_name)
+    if not tokens:
+        return ""
+
+    clean_founder = founder_name.strip()
+    clean_company = (company_name or "").strip()
+    if clean_company:
+        query = f'"{clean_founder}" "{clean_company}" instagram OR twitter OR x OR youtube OR linkedin'
+    else:
+        query = f'"{clean_founder}" instagram OR twitter OR x OR youtube OR linkedin'
+
+    company_social_norm = company_social_url.strip().rstrip("/").lower() if company_social_url else ""
+
+    rows, _ = search_web_results(
+        query,
+        search_api_key=search_api_key,
+        search_provider=search_provider,
+        max_results=8,
+    )
+
+    candidates: list[tuple[str, str, str]] = [
+        (r.get("url", ""), r.get("title", ""), r.get("snippet", ""))
+        for r in rows
+    ]
+    if fallback_linkedin_url:
+        candidates.append((fallback_linkedin_url, clean_founder, clean_company))
+
+    best_url = ""
+    best_score = -1
+
+    for raw_url, title, snippet in candidates:
+        clean = (raw_url or "").strip().split("?", 1)[0].rstrip("/")
+        if not _is_valid_founder_social_profile(clean):
+            continue
+        if not is_creator and company_social_norm and clean.lower() == company_social_norm:
+            continue
+
+        host = normalize_domain(clean)
+        path_low = urlparse(clean).path.lower()
+        title_low = (title or "").lower()
+        snippet_low = (snippet or "").lower()
+
+        path_hits = sum(1 for t in tokens if t in path_low)
+        title_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", title_low))
+        snippet_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", snippet_low))
+
+        if path_hits == 0 and title_hits == 0 and snippet_hits < len(tokens):
+            continue
+
+        score = 0
+        if host in {"instagram.com", "x.com", "twitter.com"}:
+            score += 7
+        elif host in {"youtube.com", "tiktok.com"}:
+            score += 6
+        elif host == "linkedin.com":
+            score += 4
+
+        score += path_hits * 6 + title_hits * 4 + snippet_hits * 2
+
+        if clean_company and clean_company.lower() in f"{title_low} {snippet_low}":
+            score += 3
+
+        if score > best_score:
+            best_score = score
+            best_url = clean
+
+    return best_url
+
+
 def _pick_best_linkedin(urls: list[str]) -> tuple[str, str]:
     """Return (founder_profile_url, company_page_url) from candidate URLs."""
     person_url = ""
@@ -1068,6 +1180,16 @@ def fill_missing_reasons(
     if not str(lead.get("contact_name") or "").strip():
         lead["contact_name"] = "Not found — founder contact not publicly listed"
         lead["contact_role"] = ""
+
+    if not str(lead.get("founder_social_url") or "").strip():
+        has_real_founder, _ = has_known_founder_contact(
+            str(lead.get("contact_name") or ""),
+            str(lead.get("contact_role") or ""),
+        )
+        if not has_real_founder:
+            lead["founder_social_url"] = "Not found — founder contact not publicly listed"
+        else:
+            lead["founder_social_url"] = "Not found — no personal social profile listed for founder"
 
     if not str(lead.get("contact_source") or "").strip():
         lead["contact_source"] = "Not found — no LinkedIn or contact page publicly listed"
@@ -1275,6 +1397,31 @@ def enrich_lead_contact(
             search_provider=search_provider,
         )
     lead["social_url"] = best_social
+
+    # Search for the founder/contact's personal social media page when a real name is known
+    existing_founder_social = str(lead.get("founder_social_url") or "").strip()
+    if existing_founder_social and not _is_valid_founder_social_profile(existing_founder_social):
+        existing_founder_social = ""
+    if (
+        not is_creator
+        and existing_founder_social
+        and best_social
+        and existing_founder_social.rstrip("/").lower() == best_social.rstrip("/").lower()
+    ):
+        existing_founder_social = ""
+
+    if existing_founder_social:
+        lead["founder_social_url"] = existing_founder_social
+    else:
+        lead["founder_social_url"] = find_founder_social_url(
+            founder_name=founder_name,
+            company_name=company_name,
+            company_social_url=best_social,
+            is_creator=is_creator,
+            search_api_key=search_api_key,
+            search_provider=search_provider,
+            fallback_linkedin_url=person_linkedin,
+        )
 
     # Pick highest-ranked outreach-friendly public email (skipping privacy@/dpo@/legal@/support@/care@)
     if found_emails:
