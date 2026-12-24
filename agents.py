@@ -973,7 +973,7 @@ def _is_valid_founder_social_profile(url: str) -> bool:
 
 
 def _founder_name_tokens(founder_name: str) -> list[str]:
-    primary = (founder_name or "").split(",", 1)[0].strip().lower()
+    primary = (founder_name or "").split("—", 1)[0].split(" - ", 1)[0].split(",", 1)[0].strip().lower()
     skip = {"dr", "mr", "mrs", "ms", "miss", "prof", "md", "phd", "jr", "sr", "ii", "iii"}
     return [t for t in re.findall(r"[a-z0-9]+", primary) if len(t) >= 2 and t not in skip]
 
@@ -988,20 +988,20 @@ def find_founder_social_url(
     fallback_linkedin_url: str = "",
 ) -> str:
     """Search for a real founder/contact's personal social profile URL."""
+    clean_fallback = (fallback_linkedin_url or "").strip().split("?", 1)[0].rstrip("/")
+    valid_fallback = clean_fallback if _is_valid_founder_social_profile(clean_fallback) else ""
+
     ok_founder, _ = has_known_founder_contact(founder_name)
     if not ok_founder:
-        return ""
+        return valid_fallback
 
     tokens = _founder_name_tokens(founder_name)
     if not tokens:
-        return ""
+        return valid_fallback
 
     clean_founder = founder_name.strip()
     clean_company = (company_name or "").strip()
-    if clean_company:
-        query = f'"{clean_founder}" "{clean_company}" instagram OR twitter OR x OR youtube OR linkedin'
-    else:
-        query = f'"{clean_founder}" instagram OR twitter OR x OR youtube OR linkedin'
+    query = f'"{clean_founder}" instagram OR twitter OR x.com OR youtube OR linkedin'
 
     company_social_norm = company_social_url.strip().rstrip("/").lower() if company_social_url else ""
 
@@ -1016,8 +1016,6 @@ def find_founder_social_url(
         (r.get("url", ""), r.get("title", ""), r.get("snippet", ""))
         for r in rows
     ]
-    if fallback_linkedin_url:
-        candidates.append((fallback_linkedin_url, clean_founder, clean_company))
 
     best_url = ""
     best_score = -1
@@ -1058,7 +1056,7 @@ def find_founder_social_url(
             best_score = score
             best_url = clean
 
-    return best_url
+    return best_url or valid_fallback
 
 
 def _pick_best_linkedin(urls: list[str]) -> tuple[str, str]:
@@ -1181,15 +1179,29 @@ def fill_missing_reasons(
         lead["contact_name"] = "Not found — founder contact not publicly listed"
         lead["contact_role"] = ""
 
-    if not str(lead.get("founder_social_url") or "").strip():
-        has_real_founder, _ = has_known_founder_contact(
-            str(lead.get("contact_name") or ""),
-            str(lead.get("contact_role") or ""),
-        )
-        if not has_real_founder:
-            lead["founder_social_url"] = "Not found — founder contact not publicly listed"
+    is_creator = str(lead.get("lead_type") or "Startup").strip().lower() == "creator"
+    current_fs = str(lead.get("founder_social_url") or "").strip()
+    if not current_fs or current_fs.lower().startswith("not found"):
+        raw_social = str(lead.get("social_url") or "").strip()
+        raw_source = str(lead.get("contact_source") or "").strip()
+        raw_web = str(lead.get("website_url") or "").strip()
+        if is_creator and raw_social and raw_social.startswith("http") and not raw_social.lower().startswith("not found"):
+            lead["founder_social_url"] = raw_social
+        elif is_creator and _is_valid_founder_social_profile(raw_source):
+            lead["founder_social_url"] = raw_source
+        elif is_creator and _is_valid_founder_social_profile(raw_web):
+            lead["founder_social_url"] = raw_web
+        elif _is_valid_founder_social_profile(raw_source):
+            lead["founder_social_url"] = raw_source
         else:
-            lead["founder_social_url"] = "Not found — no personal social profile listed for founder"
+            has_real_founder, _ = has_known_founder_contact(
+                str(lead.get("contact_name") or ""),
+                str(lead.get("contact_role") or ""),
+            )
+            if not has_real_founder:
+                lead["founder_social_url"] = "Not found — founder contact not publicly listed"
+            else:
+                lead["founder_social_url"] = "Not found — no personal social profile listed for founder"
 
     if not str(lead.get("contact_source") or "").strip():
         lead["contact_source"] = "Not found — no LinkedIn or contact page publicly listed"
@@ -1398,31 +1410,6 @@ def enrich_lead_contact(
         )
     lead["social_url"] = best_social
 
-    # Search for the founder/contact's personal social media page when a real name is known
-    existing_founder_social = str(lead.get("founder_social_url") or "").strip()
-    if existing_founder_social and not _is_valid_founder_social_profile(existing_founder_social):
-        existing_founder_social = ""
-    if (
-        not is_creator
-        and existing_founder_social
-        and best_social
-        and existing_founder_social.rstrip("/").lower() == best_social.rstrip("/").lower()
-    ):
-        existing_founder_social = ""
-
-    if existing_founder_social:
-        lead["founder_social_url"] = existing_founder_social
-    else:
-        lead["founder_social_url"] = find_founder_social_url(
-            founder_name=founder_name,
-            company_name=company_name,
-            company_social_url=best_social,
-            is_creator=is_creator,
-            search_api_key=search_api_key,
-            search_provider=search_provider,
-            fallback_linkedin_url=person_linkedin,
-        )
-
     # Pick highest-ranked outreach-friendly public email (skipping privacy@/dpo@/legal@/support@/care@)
     if found_emails:
         ranked = extract_all_public_emails(
@@ -1436,7 +1423,7 @@ def enrich_lead_contact(
         existing_em = str(lead.get("email") or "").strip().lower()
         lead["email"] = "" if (not existing_em or existing_em.startswith("not found") or is_blocked_outreach_email(existing_em)) else existing_em
 
-    # Populate LinkedIn / Contact Source fallback column
+    # Populate LinkedIn / Contact Source fallback column BEFORE founder social fallback
     existing_source = str(lead.get("contact_source") or "").strip()
     if person_linkedin:
         lead["contact_source"] = person_linkedin
@@ -1450,6 +1437,56 @@ def enrich_lead_contact(
         lead["contact_source"] = url or best_social
     else:
         lead["contact_source"] = ""
+
+    # Populate Founder Social Media:
+    # - Creators: their Social / Instagram (or personal social/LinkedIn URL) IS their personal social page
+    # - Startups: search broadly for founder, falling back to personal LinkedIn (linkedin.com/in/...)
+    existing_founder_social = str(lead.get("founder_social_url") or "").strip()
+    if existing_founder_social and not _is_valid_founder_social_profile(existing_founder_social):
+        existing_founder_social = ""
+    if (
+        not is_creator
+        and existing_founder_social
+        and best_social
+        and existing_founder_social.rstrip("/").lower() == best_social.rstrip("/").lower()
+    ):
+        existing_founder_social = ""
+
+    linkedin_fallback = person_linkedin or (
+        lead["contact_source"] if _is_valid_founder_social_profile(lead["contact_source"]) else ""
+    )
+
+    if is_creator:
+        if best_social:
+            lead["founder_social_url"] = best_social
+        elif existing_founder_social:
+            lead["founder_social_url"] = existing_founder_social
+        elif linkedin_fallback:
+            lead["founder_social_url"] = linkedin_fallback
+        elif url and _is_valid_founder_social_profile(url):
+            lead["founder_social_url"] = url
+        else:
+            lead["founder_social_url"] = find_founder_social_url(
+                founder_name=founder_name or company_name,
+                company_name=company_name,
+                company_social_url=best_social,
+                is_creator=True,
+                search_api_key=search_api_key,
+                search_provider=search_provider,
+                fallback_linkedin_url=linkedin_fallback,
+            )
+    elif existing_founder_social:
+        lead["founder_social_url"] = existing_founder_social
+    else:
+        lead["founder_social_url"] = find_founder_social_url(
+            founder_name=founder_name,
+            company_name=company_name,
+            company_social_url=best_social,
+            is_creator=False,
+            search_api_key=search_api_key,
+            search_provider=search_provider,
+            fallback_linkedin_url=linkedin_fallback,
+        )
 
     # Note: do NOT fill missing reasons before creator empty-URL guard checks raw emptiness in app.py
     # Call fill_missing_reasons() right after that guard (or when enrich_contacts=True in standalone usage).

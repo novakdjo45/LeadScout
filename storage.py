@@ -49,6 +49,27 @@ def build_name_dedup_key(name: str) -> str:
     return f"cname:{norm}" if norm else ""
 
 
+_PERSONAL_SOCIAL_PREFIXES = (
+    "linkedin.com/in/",
+    "instagram.com/",
+    "youtube.com/",
+    "youtu.be/",
+    "tiktok.com/",
+    "x.com/",
+    "twitter.com/",
+)
+
+
+def _is_personal_social_or_linkedin(url: str) -> bool:
+    u = (url or "").strip()
+    low = u.lower()
+    if not u.startswith(("http://", "https://")) or low.startswith("not found"):
+        return False
+    if any(bad in low for bad in ("/share", "linktr.ee", "/intent/", "/explore/")):
+        return False
+    return any(dom in low for dom in _PERSONAL_SOCIAL_PREFIXES)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -158,9 +179,11 @@ class LeadStorage:
                 for col_name, col_def in expected_cols:
                     if col_name not in cols:
                         conn.execute(f"ALTER TABLE leads ADD COLUMN {col_name} {col_def}")
-                # Backfill normalized company/creator name dedup keys for pre-existing leads
+                # Backfill normalized company/creator name dedup keys & founder_social_url for existing leads
                 now = _utc_now()
-                existing_rows = conn.execute("SELECT name FROM leads").fetchall()
+                existing_rows = conn.execute(
+                    "SELECT id, name, lead_type, website_url, social_url, contact_source, founder_social_url FROM leads"
+                ).fetchall()
                 for row in existing_rows:
                     nk = build_name_dedup_key(str(row["name"] or ""))
                     if nk:
@@ -171,6 +194,28 @@ class LeadStorage:
                             """,
                             (nk, "cname", str(row["name"] or ""), now),
                         )
+
+                    cur_fs = str(row["founder_social_url"] or "").strip()
+                    if not cur_fs or cur_fs.lower().startswith("not found"):
+                        ltype = str(row["lead_type"] or "").strip().lower()
+                        s_url = str(row["social_url"] or "").strip()
+                        c_src = str(row["contact_source"] or "").strip()
+                        w_url = str(row["website_url"] or "").strip()
+                        backfill_fs = ""
+                        if ltype == "creator":
+                            if s_url.startswith(("http://", "https://")) and not s_url.lower().startswith("not found"):
+                                backfill_fs = s_url
+                            elif _is_personal_social_or_linkedin(c_src):
+                                backfill_fs = c_src
+                            elif _is_personal_social_or_linkedin(w_url):
+                                backfill_fs = w_url
+                        elif _is_personal_social_or_linkedin(c_src):
+                            backfill_fs = c_src
+                        if backfill_fs:
+                            conn.execute(
+                                "UPDATE leads SET founder_social_url = ?, updated_at = ? WHERE id = ?",
+                                (backfill_fs, now, row["id"]),
+                            )
         except (sqlite3.Error, OSError):
             self._use_fallback = True
 

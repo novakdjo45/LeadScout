@@ -154,6 +154,38 @@ def format_contact_display(name: str, role: str) -> str:
     return n or r or "Not found — founder contact not publicly listed"
 
 
+def _resolve_founder_social_display(row: dict[str, Any]) -> str:
+    fs = str(row.get("founder_social_url") or "").strip()
+    if fs and not fs.lower().startswith("not found"):
+        return fs
+
+    is_creator = str(row.get("lead_type") or "").strip().lower() == "creator"
+    s_url = str(row.get("social_url") or "").strip()
+    c_src = str(row.get("contact_source") or "").strip()
+    w_url = str(row.get("website_url") or "").strip()
+    personal_domains = (
+        "linkedin.com/in/", "instagram.com/", "youtube.com/", "youtu.be/",
+        "tiktok.com/", "x.com/", "twitter.com/",
+    )
+
+    if is_creator:
+        if s_url.startswith(("http://", "https://")) and not s_url.lower().startswith("not found"):
+            return s_url
+        for candidate in (c_src, w_url):
+            if candidate.startswith(("http://", "https://")) and any(d in candidate.lower() for d in personal_domains):
+                return candidate
+    else:
+        if c_src.startswith(("http://", "https://")) and any(d in c_src.lower() for d in personal_domains):
+            return c_src
+
+    if fs:
+        return fs
+    c_name = str(row.get("contact_name") or "").strip()
+    if not c_name or c_name.lower().startswith("not found"):
+        return "Not found — founder contact not publicly listed"
+    return "Not found — no personal social profile listed for founder"
+
+
 def _non_blank(val: Any, fallback: str) -> str:
     s = str(val or "").strip()
     return s if s else fallback
@@ -901,15 +933,7 @@ else:
             "Website/Profile URL": _non_blank(r.get("website_url"), "Not found — no official website matched this niche"),
             "Social / Instagram": _non_blank(r.get("social_url"), "Not found — no matching Instagram/social profile in search results"),
             "Contact Name & Role": format_contact_display(r.get("contact_name", ""), r.get("contact_role", "")),
-            "Founder Social Media": _non_blank(
-                r.get("founder_social_url"),
-                (
-                    "Not found — founder contact not publicly listed"
-                    if str(r.get("contact_name") or "").strip().lower().startswith("not found")
-                    or not str(r.get("contact_name") or "").strip()
-                    else "Not found — no personal social profile listed for founder"
-                ),
-            ),
+            "Founder Social Media": _resolve_founder_social_display(r),
             "LinkedIn / Contact Source": _non_blank(r.get("contact_source"), "Not found — no LinkedIn or contact page publicly listed"),
             "Email": _non_blank(r.get("email"), "Not found — no public email on site or search"),
             "Email Status": r.get("email_status", "Unverified"),
