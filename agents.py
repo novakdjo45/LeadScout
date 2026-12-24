@@ -836,22 +836,22 @@ def resolve_official_website(
 
 _SOCIAL_BAD_SEGMENTS = (
     "/p/", "/reel/", "/reels/", "/stories/", "/explore/", "/accounts/",
-    "/share", "/sharer", "/intent/", "/hashtag/", "/search", "/watch?",
-    "/shorts/", "/login", "/signup", "/about", "/privacy", "/terms",
-    "/channel/videos", "/home", "/discover", "/status/", "/i/",
+    "/share", "/sharer", "/intent/", "/hashtag/", "/tags/", "/tag/", "/tagged/",
+    "/search", "/watch?", "/shorts/", "/login", "/signup", "/about", "/privacy",
+    "/terms", "/channel/videos", "/home", "/discover", "/status/", "/i/",
     "linktr.ee", "linktree", "beacons.ai", "stan.store", "linkinbio",
     "/direct/", "/messages/", "/notifications/", "/compose/", "/download",
 )
 
 _SOCIAL_RESERVED_FIRST_SEGS = {
     "p", "reel", "reels", "stories", "explore", "intent", "share", "sharer",
-    "search", "watch", "results", "feed", "tags", "tag", "linktr.ee", "linktree",
-    "beacons.ai", "stan.store", "linkinbio", "bio", "about", "privacy", "terms",
-    "help", "support", "legal", "download", "accounts", "directory", "topics",
-    "press", "blog", "developers", "business", "settings", "home", "login",
-    "signup", "oauth", "api", "embed", "widget", "live", "playlist", "clip",
-    "shorts", "direct", "messages", "notifications", "i", "compose", "hashtag",
-    "channel", "c", "user",
+    "search", "watch", "results", "feed", "tags", "tag", "tagged", "linktr.ee",
+    "linktree", "beacons.ai", "stan.store", "linkinbio", "bio", "about",
+    "privacy", "terms", "help", "support", "legal", "download", "accounts",
+    "directory", "topics", "press", "blog", "developers", "business", "settings",
+    "home", "login", "signup", "oauth", "api", "embed", "widget", "live",
+    "playlist", "clip", "shorts", "direct", "messages", "notifications", "i",
+    "compose", "hashtag", "channel", "c", "user", "tv",
 }
 
 
@@ -878,6 +878,9 @@ def _is_valid_social_profile(url: str) -> bool:
     # Allow YouTube /channel/<id>, /c/<name>, /user/<name> ONLY when a second segment exists
     if host == "youtube.com" and first in {"channel", "c", "user"}:
         return len(segs) >= 2
+    # Instagram profiles are strictly top-level /<handle>/ (reject /<handle>/tagged/ or subpages)
+    if host == "instagram.com" and len(segs) != 1:
+        return False
     if first in _SOCIAL_RESERVED_FIRST_SEGS:
         return False
     # Reject generic domain-like paths accidentally parsed (e.g., instagram.com/example.com)
@@ -978,6 +981,30 @@ def _founder_name_tokens(founder_name: str) -> list[str]:
     return [t for t in re.findall(r"[a-z0-9]+", primary) if len(t) >= 2 and t not in skip]
 
 
+def _normalize_social_profile_url(url: str) -> str:
+    clean = (url or "").strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if not clean:
+        return ""
+    host = normalize_domain(clean)
+    if host == "instagram.com":
+        segs = [s.strip() for s in urlparse(clean).path.split("/") if s.strip()]
+        if len(segs) == 1:
+            return f"https://www.instagram.com/{segs[0]}/"
+    return clean
+
+
+def _social_tier(url: str) -> int:
+    """Return strict priority tier: 1=Instagram, 2=X/Twitter/YouTube/TikTok, 3=LinkedIn /in/."""
+    host = normalize_domain(url)
+    if host == "instagram.com":
+        return 1
+    if host in {"x.com", "twitter.com", "youtube.com", "tiktok.com"}:
+        return 2
+    if host == "linkedin.com":
+        return 3
+    return 99
+
+
 def find_founder_social_url(
     founder_name: str,
     company_name: str = "",
@@ -986,9 +1013,16 @@ def find_founder_social_url(
     search_api_key: str = "",
     search_provider: str = "Auto",
     fallback_linkedin_url: str = "",
+    extra_candidates: Optional[list[str]] = None,
 ) -> str:
-    """Search for a real founder/contact's personal social profile URL."""
-    clean_fallback = (fallback_linkedin_url or "").strip().split("?", 1)[0].rstrip("/")
+    """Search for a real founder/contact's personal social profile URL.
+
+    Strict priority order:
+    1. Personal Instagram (site:instagram.com "{founder_name}", then "{founder_name}" instagram)
+    2. Personal X/Twitter, YouTube, or TikTok
+    3. Personal LinkedIn (linkedin.com/in/...) fallback only
+    """
+    clean_fallback = _normalize_social_profile_url(fallback_linkedin_url)
     valid_fallback = clean_fallback if _is_valid_founder_social_profile(clean_fallback) else ""
 
     ok_founder, _ = has_known_founder_contact(founder_name)
@@ -1001,62 +1035,88 @@ def find_founder_social_url(
 
     clean_founder = founder_name.strip()
     clean_company = (company_name or "").strip()
-    query = f'"{clean_founder}" instagram OR twitter OR x.com OR youtube OR linkedin'
+    company_social_norm = _normalize_social_profile_url(company_social_url).rstrip("/").lower() if company_social_url else ""
 
-    company_social_norm = company_social_url.strip().rstrip("/").lower() if company_social_url else ""
+    tier_best: dict[int, tuple[int, str]] = {}
 
-    rows, _ = search_web_results(
-        query,
-        search_api_key=search_api_key,
-        search_provider=search_provider,
-        max_results=8,
-    )
+    def _consider_candidates(rows: list[tuple[str, str, str]], require_name_match: bool = True) -> None:
+        for raw_url, title, snippet in rows:
+            clean = _normalize_social_profile_url(raw_url)
+            if not _is_valid_founder_social_profile(clean):
+                continue
+            if not is_creator and company_social_norm and clean.rstrip("/").lower() == company_social_norm:
+                continue
 
-    candidates: list[tuple[str, str, str]] = [
-        (r.get("url", ""), r.get("title", ""), r.get("snippet", ""))
-        for r in rows
+            tier = _social_tier(clean)
+            if tier > 3:
+                continue
+
+            path_low = urlparse(clean).path.lower()
+            title_low = (title or "").lower()
+            snippet_low = (snippet or "").lower()
+
+            path_hits = sum(1 for t in tokens if t in path_low)
+            title_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", title_low))
+            snippet_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", snippet_low))
+
+            if require_name_match and path_hits == 0 and title_hits < len(tokens):
+                # Allow full-name snippet match only when at least a title or path signal exists
+                if not (title_hits >= 1 and snippet_hits >= len(tokens)):
+                    continue
+
+            score = path_hits * 6 + title_hits * 4 + snippet_hits * 2
+            if clean_company and clean_company.lower() in f"{title_low} {snippet_low}":
+                score += 3
+
+            prev = tier_best.get(tier)
+            if prev is None or score > prev[0]:
+                tier_best[tier] = (score, clean)
+
+    # Seed any already-known extra candidates (e.g. creator's YouTube/TikTok or pre-extracted social URL)
+    if extra_candidates:
+        _consider_candidates([(u, clean_founder, clean_company) for u in extra_candidates], require_name_match=False)
+
+    # 1st choice: Dedicated Instagram-first search (runs even when LinkedIn already exists)
+    ig_queries = [
+        f'site:instagram.com "{clean_founder}"',
+        f'"{clean_founder}" instagram',
     ]
+    for q in ig_queries:
+        rows, _ = search_web_results(
+            q,
+            search_api_key=search_api_key,
+            search_provider=search_provider,
+            max_results=8,
+        )
+        _consider_candidates(
+            [(r.get("url", ""), r.get("title", ""), r.get("snippet", "")) for r in rows]
+        )
+        if 1 in tier_best:
+            return tier_best[1][1]
 
-    best_url = ""
-    best_score = -1
+    # 2nd choice: Search X/Twitter, YouTube, TikTok if no Instagram profile was found
+    if 2 not in tier_best:
+        rows2, _ = search_web_results(
+            f'"{clean_founder}" twitter OR x.com OR youtube OR tiktok',
+            search_api_key=search_api_key,
+            search_provider=search_provider,
+            max_results=8,
+        )
+        _consider_candidates(
+            [(r.get("url", ""), r.get("title", ""), r.get("snippet", "")) for r in rows2]
+        )
 
-    for raw_url, title, snippet in candidates:
-        clean = (raw_url or "").strip().split("?", 1)[0].rstrip("/")
-        if not _is_valid_founder_social_profile(clean):
-            continue
-        if not is_creator and company_social_norm and clean.lower() == company_social_norm:
-            continue
+    if 1 in tier_best:
+        return tier_best[1][1]
+    if 2 in tier_best:
+        return tier_best[2][1]
 
-        host = normalize_domain(clean)
-        path_low = urlparse(clean).path.lower()
-        title_low = (title or "").lower()
-        snippet_low = (snippet or "").lower()
-
-        path_hits = sum(1 for t in tokens if t in path_low)
-        title_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", title_low))
-        snippet_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", snippet_low))
-
-        if path_hits == 0 and title_hits == 0 and snippet_hits < len(tokens):
-            continue
-
-        score = 0
-        if host in {"instagram.com", "x.com", "twitter.com"}:
-            score += 7
-        elif host in {"youtube.com", "tiktok.com"}:
-            score += 6
-        elif host == "linkedin.com":
-            score += 4
-
-        score += path_hits * 6 + title_hits * 4 + snippet_hits * 2
-
-        if clean_company and clean_company.lower() in f"{title_low} {snippet_low}":
-            score += 3
-
-        if score > best_score:
-            best_score = score
-            best_url = clean
-
-    return best_url or valid_fallback
+    # 3rd choice (fallback only): Personal LinkedIn (linkedin.com/in/...)
+    if 3 in tier_best:
+        return tier_best[3][1]
+    if valid_fallback:
+        return valid_fallback
+    return ""
 
 
 def _pick_best_linkedin(urls: list[str]) -> tuple[str, str]:
@@ -1438,17 +1498,17 @@ def enrich_lead_contact(
     else:
         lead["contact_source"] = ""
 
-    # Populate Founder Social Media:
-    # - Creators: their Social / Instagram (or personal social/LinkedIn URL) IS their personal social page
-    # - Startups: search broadly for founder, falling back to personal LinkedIn (linkedin.com/in/...)
-    existing_founder_social = str(lead.get("founder_social_url") or "").strip()
+    # Populate Founder Social Media with strict priority:
+    # 1. Personal Instagram -> 2. Personal X/Twitter/YouTube/TikTok -> 3. Personal LinkedIn (/in/)
+    # Never skip Instagram lookup just because a LinkedIn URL already exists.
+    existing_founder_social = _normalize_social_profile_url(str(lead.get("founder_social_url") or ""))
     if existing_founder_social and not _is_valid_founder_social_profile(existing_founder_social):
         existing_founder_social = ""
     if (
         not is_creator
         and existing_founder_social
         and best_social
-        and existing_founder_social.rstrip("/").lower() == best_social.rstrip("/").lower()
+        and existing_founder_social.rstrip("/").lower() == _normalize_social_profile_url(best_social).rstrip("/").lower()
     ):
         existing_founder_social = ""
 
@@ -1457,15 +1517,17 @@ def enrich_lead_contact(
     )
 
     if is_creator:
-        if best_social:
-            lead["founder_social_url"] = best_social
-        elif existing_founder_social:
-            lead["founder_social_url"] = existing_founder_social
-        elif linkedin_fallback:
-            lead["founder_social_url"] = linkedin_fallback
-        elif url and _is_valid_founder_social_profile(url):
-            lead["founder_social_url"] = url
+        # If Creator already has an Instagram URL in social_url or founder_social_url, use it directly
+        creator_ig = ""
+        for cand_u in (existing_founder_social, best_social, url):
+            norm_u = _normalize_social_profile_url(cand_u)
+            if norm_u and normalize_domain(norm_u) == "instagram.com" and _is_valid_founder_social_profile(norm_u):
+                creator_ig = norm_u
+                break
+        if creator_ig:
+            lead["founder_social_url"] = creator_ig
         else:
+            extra = [u for u in (existing_founder_social, best_social, url) if u and _is_valid_founder_social_profile(u)]
             lead["founder_social_url"] = find_founder_social_url(
                 founder_name=founder_name or company_name,
                 company_name=company_name,
@@ -1474,10 +1536,12 @@ def enrich_lead_contact(
                 search_api_key=search_api_key,
                 search_provider=search_provider,
                 fallback_linkedin_url=linkedin_fallback,
+                extra_candidates=extra,
             )
-    elif existing_founder_social:
+    elif existing_founder_social and normalize_domain(existing_founder_social) == "instagram.com":
         lead["founder_social_url"] = existing_founder_social
     else:
+        extra = [existing_founder_social] if existing_founder_social else []
         lead["founder_social_url"] = find_founder_social_url(
             founder_name=founder_name,
             company_name=company_name,
@@ -1486,6 +1550,7 @@ def enrich_lead_contact(
             search_api_key=search_api_key,
             search_provider=search_provider,
             fallback_linkedin_url=linkedin_fallback,
+            extra_candidates=extra,
         )
 
     # Note: do NOT fill missing reasons before creator empty-URL guard checks raw emptiness in app.py

@@ -65,7 +65,10 @@ def _is_personal_social_or_linkedin(url: str) -> bool:
     low = u.lower()
     if not u.startswith(("http://", "https://")) or low.startswith("not found"):
         return False
-    if any(bad in low for bad in ("/share", "linktr.ee", "/intent/", "/explore/")):
+    if any(
+        bad in low
+        for bad in ("/p/", "/reel/", "/reels/", "/stories/", "/explore/", "/tags/", "/tag/", "/share", "linktr.ee", "/intent/")
+    ):
         return False
     return any(dom in low for dom in _PERSONAL_SOCIAL_PREFIXES)
 
@@ -196,14 +199,19 @@ class LeadStorage:
                         )
 
                     cur_fs = str(row["founder_social_url"] or "").strip()
-                    if not cur_fs or cur_fs.lower().startswith("not found"):
-                        ltype = str(row["lead_type"] or "").strip().lower()
-                        s_url = str(row["social_url"] or "").strip()
-                        c_src = str(row["contact_source"] or "").strip()
-                        w_url = str(row["website_url"] or "").strip()
+                    ltype = str(row["lead_type"] or "").strip().lower()
+                    s_url = str(row["social_url"] or "").strip()
+                    c_src = str(row["contact_source"] or "").strip()
+                    w_url = str(row["website_url"] or "").strip()
+
+                    # If a Creator currently has LinkedIn or Not found while an Instagram URL exists, prefer Instagram
+                    creator_has_ig = ltype == "creator" and "instagram.com/" in s_url.lower() and _is_personal_social_or_linkedin(s_url)
+                    if not cur_fs or cur_fs.lower().startswith("not found") or (
+                        creator_has_ig and "instagram.com/" not in cur_fs.lower()
+                    ):
                         backfill_fs = ""
                         if ltype == "creator":
-                            if s_url.startswith(("http://", "https://")) and not s_url.lower().startswith("not found"):
+                            if s_url.startswith(("http://", "https://")) and not s_url.lower().startswith("not found") and _is_personal_social_or_linkedin(s_url):
                                 backfill_fs = s_url
                             elif _is_personal_social_or_linkedin(c_src):
                                 backfill_fs = c_src
