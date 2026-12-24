@@ -17,7 +17,7 @@ import dns.exception
 import dns.resolver
 import requests
 
-from storage import LeadStorage
+from storage import LeadStorage, build_name_dedup_key, normalize_company_name
 
 # ---------------------------------------------------------------------------
 # Deduplication helpers
@@ -236,17 +236,21 @@ def build_contact_dedup_key(contact_name: str) -> str:
 
 
 class DuplicateTracker:
-    """Tracks seen domains/handles/contact names both across runs (SQLite) and within the active run."""
+    """Tracks seen domains/handles/company names/contact names both across runs (SQLite) and within the active run."""
 
     def __init__(self, storage: LeadStorage) -> None:
         self.storage = storage
         self.batch_seen: set[str] = set()
         self.contact_seen: set[str] = set()
-        # Seed known real contact names from existing saved leads
-        for row in storage.list_leads(limit=1000):
+        self.name_seen: set[str] = set()
+        # Seed known real contact names and normalized company/creator names from existing saved leads
+        for row in storage.list_leads(limit=5000):
             ck = build_contact_dedup_key(str(row.get("contact_name") or ""))
             if ck:
                 self.contact_seen.add(ck)
+            nk = build_name_dedup_key(str(row.get("name") or ""))
+            if nk:
+                self.name_seen.add(nk)
 
     def is_duplicate(self, dedup_key: str) -> bool:
         if not dedup_key:
@@ -255,18 +259,27 @@ class DuplicateTracker:
             return True
         return self.storage.is_seen(dedup_key)
 
+    def is_duplicate_name(self, name: str) -> bool:
+        nk = build_name_dedup_key(name)
+        if not nk:
+            return False
+        return nk in self.name_seen or self.storage.is_name_seen(name)
+
     def is_duplicate_contact(self, contact_name: str) -> bool:
         ck = build_contact_dedup_key(contact_name)
         if not ck:
             return False
         return ck in self.contact_seen or self.storage.is_seen(ck)
 
-    def mark_batch_seen(self, dedup_key: str, contact_name: str = "") -> None:
+    def mark_batch_seen(self, dedup_key: str, contact_name: str = "", name: str = "") -> None:
         if dedup_key:
             self.batch_seen.add(dedup_key)
         ck = build_contact_dedup_key(contact_name)
         if ck:
             self.contact_seen.add(ck)
+        nk = build_name_dedup_key(name)
+        if nk:
+            self.name_seen.add(nk)
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +293,7 @@ class FilterRules:
     exclude_inhouse_copywriters: bool = True
     min_followers: int = 100_000
     max_followers: int = 800_000
+    require_known_founder: bool = False
 
 
 UNICORN_KEYWORDS = (
@@ -506,6 +520,52 @@ def estimate_team_size_from_text(text: str) -> Optional[int]:
     return None
 
 
+_ROLE_ONLY_WORDS = {
+    "founder", "founders", "cofounder", "co-founder", "ceo", "cto", "coo",
+    "cfo", "cmo", "president", "vp", "director", "head", "lead", "leader",
+    "manager", "marketing", "growth", "owner", "partner", "creator", "admin",
+    "contact", "representative", "spokesperson", "team", "staff", "editor",
+    "unknown", "not", "found", "listed", "publicly", "available", "none",
+    "na", "n", "a", "tbd", "tba", "co", "of", "and", "the",
+}
+
+
+def has_known_founder_contact(contact_name: str, contact_role: str = "") -> tuple[bool, str]:
+    """Return (True, '') only when contact_name contains an actual person's name.
+
+    Rejects empty strings, 'Unknown', 'Founder', 'Not found', strings starting with
+    'Not found —' (or 'Not found -'), generic placeholders, and role-only titles.
+    """
+    raw = (contact_name or "").strip()
+    if not raw:
+        role_str = (contact_role or "").strip()
+        label = role_str if role_str else "(empty)"
+        return False, f"No known founder/contact name ({label})"
+
+    low = raw.lower()
+    if low in {"unknown", "founder", "not found", "n/a", "na", "none", "tbd", "tba", "-"}:
+        return False, f"No known founder/contact name ('{raw}')"
+    if low.startswith("not found"):
+        return False, f"No known founder/contact name ('{raw}')"
+
+    name_part = raw.split("—", 1)[0].split(" - ", 1)[0].strip()
+    if not name_part:
+        return False, f"No known founder/contact name ('{raw}')"
+
+    is_gen, gen_reason = is_generic_contact_name(name_part)
+    if is_gen:
+        return False, gen_reason
+
+    tokens = re.findall(r"[a-z]+", name_part.lower())
+    if not tokens:
+        return False, f"No known founder/contact name ('{raw}')"
+
+    if all(tok in _ROLE_ONLY_WORDS for tok in tokens):
+        return False, f"Contact name is a role/placeholder, not a person ('{raw}')"
+
+    return True, ""
+
+
 def evaluate_exclusions(lead: dict[str, Any], rules: FilterRules, niche: str = "") -> tuple[bool, str]:
     """Apply deterministic Python exclusion rules before calling Agent 2.
 
@@ -514,6 +574,7 @@ def evaluate_exclusions(lead: dict[str, Any], rules: FilterRules, niche: str = "
     name = str(lead.get("name") or "").strip()
     url = str(lead.get("website_url") or "").strip()
     contact_name = str(lead.get("contact_name") or "").strip()
+    contact_role = str(lead.get("contact_role") or "").strip()
     effective_niche = niche or str(lead.get("niche") or "")
     lead_type = str(lead.get("lead_type") or "Startup").strip().lower()
     text_blob = " ".join(
@@ -525,6 +586,12 @@ def evaluate_exclusions(lead: dict[str, Any], rules: FilterRules, niche: str = "
     is_gen, gen_reason = is_generic_contact_name(contact_name, company_name=name, niche=effective_niche)
     if is_gen:
         return False, gen_reason
+
+    # 0b. Optional strict known founder / contact name requirement
+    if rules.require_known_founder:
+        has_founder, founder_reason = has_known_founder_contact(contact_name, contact_role)
+        if not has_founder:
+            return False, founder_reason
 
     # 1. Creator follower-range check
     if lead_type == "creator":

@@ -35,6 +35,7 @@ from filters import (
     build_contact_dedup_key,
     build_dedup_key,
     evaluate_exclusions,
+    has_known_founder_contact,
     is_valid_official_url,
     verify_email,
 )
@@ -401,6 +402,7 @@ def execute_lead_pipeline(
                     startup_quota=rem_startups,
                     creator_quota=rem_creators,
                     enrich_contacts=False,  # enrich concurrently after deterministic dedup/exclusion
+                    require_known_founder=rules.require_known_founder,
                 )
             except Exception as exc:
                 warnings.append(str(exc))
@@ -446,10 +448,19 @@ def execute_lead_pipeline(
                 cand["niche"] = niche
                 cand["run_id"] = run_id
 
-                # 1. Duplicate tracker check (domain/handle + real Contact Name)
+                # 1. Duplicate tracker check (domain/handle + normalized company/creator name + real Contact Name)
                 if tracker.is_duplicate(dedup_key):
                     duplicates_total += 1
                     rejections.append({"Lead": name, "Stage": "Duplicate", "Reason": f"Already seen ({dedup_key})"})
+                    continue
+
+                if tracker.is_duplicate_name(name):
+                    duplicates_total += 1
+                    rejections.append({
+                        "Lead": name,
+                        "Stage": "Duplicate",
+                        "Reason": f"Duplicate company/creator name already seen ({name})",
+                    })
                     continue
 
                 cand_contact = str(cand.get("contact_name") or "").strip()
@@ -462,14 +473,14 @@ def execute_lead_pipeline(
                     })
                     continue
 
-                # 2. Team-size, unicorn/giant, generic contact name, in-house copywriter & follower-range check
+                # 2. Team-size, unicorn/giant, generic contact name, optional known-founder, in-house copywriter & follower-range check
                 passed, reason = evaluate_exclusions(cand, rules, niche=niche)
                 if not passed:
                     filtered_total += 1
                     rejections.append({"Lead": name, "Stage": "Exclusion Filter", "Reason": reason})
                     continue
 
-                tracker.mark_batch_seen(dedup_key, contact_name=cand_contact)
+                tracker.mark_batch_seen(dedup_key, contact_name=cand_contact, name=name)
                 exclude_hints.add(name)
                 approved_queue.append(cand)
                 if is_creator:
@@ -521,8 +532,17 @@ def execute_lead_pipeline(
                         audited_total += 1
                     enriched.pop("_domain_mismatch", None)
 
-                    # Re-check contact-name dedup in case enrichment filled in a real person's name
+                    # Re-check known-founder requirement before saving to SQLite
                     enriched_contact = str(enriched.get("contact_name") or "").strip()
+                    enriched_role = str(enriched.get("contact_role") or "").strip()
+                    if rules.require_known_founder:
+                        has_founder, founder_reason = has_known_founder_contact(enriched_contact, enriched_role)
+                        if not has_founder:
+                            filtered_total += 1
+                            rejections.append({"Lead": lead_name, "Stage": "Exclusion Filter", "Reason": founder_reason})
+                            continue
+
+                    # Re-check contact-name dedup in case enrichment filled in a real person's name
                     contact_ck = build_contact_dedup_key(enriched_contact)
                     is_creator = str(enriched.get("lead_type") or "Startup").strip().lower() == "creator"
                     orig_contact_ck = build_contact_dedup_key(str(orig.get("contact_name") or ""))
@@ -539,7 +559,11 @@ def execute_lead_pipeline(
                     if inserted:
                         if contact_ck:
                             storage.mark_seen(contact_ck, entity_type="contact", raw_value=enriched_contact)
-                            tracker.mark_batch_seen(str(enriched.get("dedup_key") or ""), contact_name=enriched_contact)
+                        tracker.mark_batch_seen(
+                            str(enriched.get("dedup_key") or ""),
+                            contact_name=enriched_contact,
+                            name=str(enriched.get("name") or lead_name),
+                        )
                         new_leads_added.append(enriched)
                         if is_creator:
                             added_creators += 1
@@ -661,6 +685,11 @@ with st.container(border=True):
                 "Exclude in-house copywriters / large marketing teams",
                 value=True,
             )
+        require_known_founder = st.checkbox(
+            "Only include leads with a known Founder / Contact Name",
+            value=False,
+            help="When checked, skips leads whose Founder / Contact Name is empty, Unknown, Founder, or Not found.",
+        )
 
     btn_col, hint_col = st.columns([1.2, 3.0])
     with btn_col:
@@ -685,6 +714,7 @@ if find_clicked:
                 exclude_inhouse_copywriters=exclude_inhouse_copywriters,
                 min_followers=int(follower_range[0]),
                 max_followers=int(follower_range[1]),
+                require_known_founder=require_known_founder,
             )
             execute_lead_pipeline(
                 llm=llm_client,

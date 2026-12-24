@@ -6,6 +6,7 @@ Falls back cleanly to in-memory JSON storage if SQLite is unavailable or unwrita
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -14,6 +15,38 @@ from typing import Any, Iterator, Optional
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "leadscout.db"
 CRM_STATUSES = ("To Contact", "Replied", "Follow-Up Needed")
+
+_COMPANY_NAME_SUFFIXES = {
+    "inc", "incorporated", "llc", "co", "company", "corp", "corporation",
+    "ltd", "limited", "plc", "llp", "lp", "gmbh", "health", "wellness",
+}
+
+
+def normalize_company_name(name: str) -> str:
+    """Normalize a company/creator name for strict duplicate detection.
+
+    Lowercases, strips punctuation and spaces, and removes trailing suffixes
+    like inc, llc, co, health, wellness, etc.
+    """
+    raw = (name or "").strip().lower()
+    if not raw:
+        return ""
+    cleaned = raw.replace("'", "").replace("\u2019", "")
+    cleaned = re.sub(r"\bl\.l\.c\.?\b", "llc", cleaned)
+    cleaned = re.sub(r"\bp\.l\.c\.?\b", "plc", cleaned)
+    cleaned = re.sub(r"\bl\.p\.?\b", "lp", cleaned)
+    tokens = re.findall(r"[a-z0-9]+", cleaned)
+    if not tokens:
+        return ""
+    while len(tokens) > 1 and tokens[-1] in _COMPANY_NAME_SUFFIXES:
+        tokens.pop()
+    return "".join(tokens)
+
+
+def build_name_dedup_key(name: str) -> str:
+    """Build a deterministic dedup key from a normalized company/creator name."""
+    norm = normalize_company_name(name)
+    return f"cname:{norm}" if norm else ""
 
 
 def _utc_now() -> str:
@@ -109,6 +142,19 @@ class LeadStorage:
                     conn.execute("ALTER TABLE leads ADD COLUMN run_id TEXT DEFAULT ''")
                 if "company_summary" not in cols:
                     conn.execute("ALTER TABLE leads ADD COLUMN company_summary TEXT DEFAULT ''")
+                # Backfill normalized company/creator name dedup keys for pre-existing leads
+                now = _utc_now()
+                existing_rows = conn.execute("SELECT name FROM leads").fetchall()
+                for row in existing_rows:
+                    nk = build_name_dedup_key(str(row["name"] or ""))
+                    if nk:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (nk, "cname", str(row["name"] or ""), now),
+                        )
         except (sqlite3.Error, OSError):
             self._use_fallback = True
 
@@ -126,6 +172,25 @@ class LeadStorage:
                 return row is not None
         except sqlite3.Error:
             return dedup_key in self._fallback_seen
+
+    def is_name_seen(self, name: str) -> bool:
+        """Return True if a lead with the same normalized company/creator name was already seen."""
+        name_key = build_name_dedup_key(name)
+        if not name_key:
+            return False
+        if self.is_seen(name_key):
+            return True
+        if self._use_fallback:
+            return any(
+                build_name_dedup_key(str(r.get("name") or "")) == name_key
+                for r in self._fallback_leads.values()
+            )
+        try:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT name FROM leads").fetchall()
+                return any(build_name_dedup_key(str(r["name"] or "")) == name_key for r in rows)
+        except sqlite3.Error:
+            return False
 
     def mark_seen(self, dedup_key: str, entity_type: str = "entity", raw_value: str = "") -> None:
         if not dedup_key:
@@ -196,16 +261,41 @@ class LeadStorage:
             "updated_at": now,
         }
 
+        name_key = build_name_dedup_key(record["name"])
+
         if self._use_fallback:
             existed = dedup_key in self._fallback_leads
-            if not existed:
+            name_existed = bool(
+                name_key
+                and (
+                    name_key in self._fallback_seen
+                    or any(
+                        build_name_dedup_key(str(r.get("name") or "")) == name_key
+                        for r in self._fallback_leads.values()
+                    )
+                )
+            )
+            if not existed and not name_existed:
                 self._fallback_leads[dedup_key] = record
                 self._fallback_seen.add(dedup_key)
+                if name_key:
+                    self._fallback_seen.add(name_key)
                 return True
             return False
 
         try:
             with self._connect() as conn:
+                if name_key:
+                    seen_name_row = conn.execute(
+                        "SELECT 1 FROM seen_entities WHERE dedup_key = ? LIMIT 1",
+                        (name_key,),
+                    ).fetchone()
+                    if seen_name_row is not None:
+                        return False
+                    existing_names = conn.execute("SELECT name FROM leads").fetchall()
+                    if any(build_name_dedup_key(str(r["name"] or "")) == name_key for r in existing_names):
+                        return False
+
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO leads (
@@ -240,20 +330,43 @@ class LeadStorage:
                         record["updated_at"],
                     ),
                 )
-                entity_type = dedup_key.split(":", 1)[0] if ":" in dedup_key else "entity"
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (dedup_key, entity_type, record["website_url"] or record["name"], now),
-                )
+                if cur.rowcount > 0:
+                    entity_type = dedup_key.split(":", 1)[0] if ":" in dedup_key else "entity"
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (dedup_key, entity_type, record["website_url"] or record["name"], now),
+                    )
+                    if name_key:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO seen_entities (dedup_key, entity_type, raw_value, first_seen_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (name_key, "cname", record["name"], now),
+                        )
                 return cur.rowcount > 0
         except sqlite3.Error:
             existed = dedup_key in self._fallback_leads
+            name_existed = bool(
+                name_key
+                and (
+                    name_key in self._fallback_seen
+                    or any(
+                        build_name_dedup_key(str(r.get("name") or "")) == name_key
+                        for r in self._fallback_leads.values()
+                    )
+                )
+            )
+            if existed or name_existed:
+                return False
             self._fallback_leads[dedup_key] = record
             self._fallback_seen.add(dedup_key)
-            return not existed
+            if name_key:
+                self._fallback_seen.add(name_key)
+            return True
 
     def update_crm_status(self, dedup_key: str, crm_status: str) -> bool:
         if not dedup_key or crm_status not in CRM_STATUSES:
@@ -420,15 +533,25 @@ class LeadStorage:
         if not dedup_key:
             return False
         if self._use_fallback:
-            existed = self._fallback_leads.pop(dedup_key, None) is not None
+            removed = self._fallback_leads.pop(dedup_key, None)
+            existed = removed is not None
             if forget_seen:
                 self._fallback_seen.discard(dedup_key)
+                if removed:
+                    nk = build_name_dedup_key(str(removed.get("name") or ""))
+                    if nk:
+                        self._fallback_seen.discard(nk)
             return existed
         try:
             with self._connect() as conn:
+                row = conn.execute("SELECT name FROM leads WHERE dedup_key = ?", (dedup_key,)).fetchone()
                 cur = conn.execute("DELETE FROM leads WHERE dedup_key = ?", (dedup_key,))
                 if forget_seen:
                     conn.execute("DELETE FROM seen_entities WHERE dedup_key = ?", (dedup_key,))
+                    if row:
+                        nk = build_name_dedup_key(str(row["name"] or ""))
+                        if nk:
+                            conn.execute("DELETE FROM seen_entities WHERE dedup_key = ?", (nk,))
                 return cur.rowcount > 0
         except sqlite3.Error:
             return False

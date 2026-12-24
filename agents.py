@@ -1328,6 +1328,7 @@ def run_discovery_agent(
     startup_quota: Optional[int] = None,
     creator_quota: Optional[int] = None,
     enrich_contacts: bool = True,
+    require_known_founder: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Run web searches and use Agent 1 LLM to extract structured raw lead candidates.
 
@@ -1401,6 +1402,13 @@ def run_discovery_agent(
         sample = sorted(list(exclude_hints))[:30]
         avoid_block = f"\nAlready seen (skip these): {', '.join(sample)}\n"
 
+    founder_hint = ""
+    if require_known_founder:
+        founder_hint = (
+            "IMPORTANT: Only return leads where a specific Founder, CEO, or Contact Person's "
+            "real name is explicitly present in the search results (omit leads without a named person).\n"
+        )
+
     system_prompt = (
         "You are Agent 1 (Lead Discovery & Enrichment Specialist) for LeadScout. "
         "Your job is to extract REAL, specific lead candidates strictly from the provided web search results. "
@@ -1424,6 +1432,7 @@ def run_discovery_agent(
         f"Niche / Industry: {niche}\n"
         f"Allowed lead types: {', '.join(allowed_types)}\n"
         f"{balance_hint}"
+        f"{founder_hint}"
         f"Creator follower target range: {min_followers:,} to {max_followers:,}\n"
         f"Extract up to {target_batch_size} strong, distinct candidate leads from the search results below.\n"
         f"{avoid_block}\n"
